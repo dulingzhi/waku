@@ -14,6 +14,8 @@ use tungstenite::stream::MaybeTlsStream;
 use uuid::Uuid;
 
 use waku_protocol::MAX_WIRE_MESSAGE_BYTES;
+use waku_protocol::diagnostics::wire_kind;
+use waku_protocol::sealed::is_record_too_large;
 use waku_protocol::{
     ClientMessage, Command, PROTOCOL_VERSION, ReplayCursor, Request, ResponseOutcome,
     ResponsePayload, RpcError, SequencedEvent, ServerMessage,
@@ -438,6 +440,47 @@ fn pairing_fingerprint_matches(fingerprint: &str, proven: &[u8; 32]) -> anyhow::
     Ok(())
 }
 
+/// Fail one request that cannot cross the wire, leaving the connection open.
+///
+/// Ending the connection instead turned one oversized message into a
+/// reconnect loop: the desktop reconnected, queued the same message again,
+/// and the daemon refused to read it again. A caller waiting on a reply is
+/// told here what became of its request; a fire-and-forget control has nobody
+/// to tell, so the log is where its loss is reported.
+fn refuse_undeliverable(inner: &ClientInner, request: &Request, error: &anyhow::Error) {
+    let kind = wire_kind(&request.command);
+    waku_protocol::diagnostics::log(format!(
+        "waku-client could not send {kind}{} to the daemon: {error}; \
+         the message was dropped and the connection stays open",
+        oversized_cargo(&request.command)
+    ));
+    if request.request_id.is_nil() {
+        return;
+    }
+    let pending = inner.pending.lock().remove(&request.request_id);
+    if let Some(pending) = pending {
+        let _ = pending.send(Err(RpcError {
+            message: format!("Waku daemon cannot receive this {kind} request: {error}"),
+        }));
+    }
+}
+
+/// What an undeliverable request was carrying, when its command says so
+/// without serializing anything.
+///
+/// Only the command whose size is the user's data rather than a bounded
+/// upload: a saved task's transcript is as long as the task, and naming the
+/// task is what turns "a message was too large" into something to act on.
+fn oversized_cargo(command: &Command) -> String {
+    match command {
+        Command::SaveTaskState { sessions, .. } => match sessions.as_slice() {
+            [session] => format!(" (the changed state of task {})", session.id),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    }
+}
+
 fn daemon_url(address: &str) -> anyhow::Result<String> {
     let normalized = if address.starts_with("ws://") || address.starts_with("wss://") {
         address.to_owned()
@@ -459,11 +502,18 @@ fn run_client(
     'connection: loop {
         while let Ok(message) = outgoing.try_recv() {
             match message {
-                Outgoing::Message(message) => {
-                    if write_sealed(&mut sealed, &message).is_err() {
-                        break 'connection;
+                Outgoing::Message(message) => match write_sealed(&mut sealed, &message) {
+                    Ok(()) => {}
+                    // Too large for the daemon to read. Nothing reached the
+                    // socket, so this is one message that cannot be delivered
+                    // and not a broken connection.
+                    Err(error) if is_record_too_large(&error) => {
+                        if let ClientMessage::Request(request) = message.as_ref() {
+                            refuse_undeliverable(&inner, request, &error);
+                        }
                     }
-                }
+                    Err(_) => break 'connection,
+                },
                 Outgoing::Shutdown => {
                     let _ = write_sealed(&mut sealed, &ClientMessage::Shutdown);
                     break 'connection;

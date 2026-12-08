@@ -27,6 +27,12 @@ const KEY_LEN: usize = 32;
 /// the nonce, not on the wire: both ends know their own direction.
 const HEADER_LEN: usize = 8;
 
+/// What a record adds to its plaintext: the counter and the tag.
+///
+/// The wire limit applies to the record, so this is what a sender subtracts
+/// from it to learn the largest plaintext it may seal.
+pub const RECORD_OVERHEAD: usize = HEADER_LEN + TAG_LEN;
+
 /// The protocol name mixed into every transcript. Changing it makes signatures
 /// from one protocol generation fail against another.
 const PROTOCOL_LABEL: &[u8] = b"waku-relay-record-v1";

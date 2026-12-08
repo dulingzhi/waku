@@ -26,6 +26,11 @@ const KEY_LEN = 32;
  * nonce, not on the wire. */
 const HEADER_LEN = 8;
 
+/** What a record adds to its plaintext: the counter and the tag
+ * (`record.rs`, `RECORD_OVERHEAD`). The wire limit applies to the record, so
+ * this is what a sender subtracts from it to learn how much it may seal. */
+export const RECORD_OVERHEAD = HEADER_LEN + TAG_LEN;
+
 /** `record.rs:32`. Mixed into every transcript; changing it makes signatures
  * from one protocol generation fail against another. */
 const PROTOCOL_LABEL = asciiBytes('waku-relay-record-v1');

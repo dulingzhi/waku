@@ -24,7 +24,8 @@ use crate::protocol::{
     ClientMessage, Command, PROTOCOL_VERSION, ReplayCursor, Request, ResponseOutcome,
     ResponsePayload, RpcError, SequencedEvent, ServerMessage, WireDriverEvent,
 };
-use waku_protocol::sealed::{AcceptError, SealedConnection};
+use waku_protocol::diagnostics::wire_kind;
+use waku_protocol::sealed::{AcceptError, SealedConnection, is_record_too_large};
 
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -450,6 +451,12 @@ impl Hub {
         let bytes = serde_json::to_string(&outcome)
             .map(|serialized| serialized.len())
             .unwrap_or(0);
+        // No client reads a record over the wire limit, so a reply this large
+        // could never be fetched either. Keeping it would only pin the memory
+        // until the next retry refused it again.
+        if bytes > MAX_WIRE_MESSAGE_BYTES {
+            return;
+        }
         let mut state = self.state.lock();
         state.cached_response_bytes = state.cached_response_bytes.saturating_add(bytes);
         state.responses.push_back((request_id, outcome, bytes));
@@ -1027,7 +1034,19 @@ where
             break;
         }
         while let Ok(message) = outgoing_rx.try_recv() {
-            if let Err(error) = write_sealed(&mut sealed, &message) {
+            let failure = match write_sealed(&mut sealed, &message) {
+                Ok(()) => None,
+                // Too large for this client to read. Nothing reached the
+                // socket, so this is one message that cannot be delivered and
+                // not a broken connection: say what it was, answer the request
+                // it belonged to with an error instead of leaving the client to
+                // time out, and go on serving.
+                Err(error) if is_record_too_large(&error) => {
+                    answer_undeliverable(&mut sealed, &message, &error).err()
+                }
+                Err(error) => Some(error),
+            };
+            if let Some(error) = failure {
                 // Diagnostic: a stalled write ends the connection even when the
                 // peer is merely slow (a busy host reading late). Report whether
                 // the underlying error was one `retryable_io` would tolerate, so
@@ -1115,9 +1134,17 @@ where
                 // A record that fails authentication, arrives out of order, or
                 // arrives as a text frame all land here. The message never
                 // contains plaintext.
-                waku_protocol::diagnostics::log(format!(
-                    "waku-daemon connection {subscriber_id}: sealed stream failed: {error:#}"
-                ));
+                match record_too_large_to_read(&error) {
+                    Some(size) => waku_protocol::diagnostics::log(format!(
+                        "waku-daemon connection {subscriber_id}: sealed stream failed: \
+                         the client sent a {size}-byte record, over the {MAX_WIRE_MESSAGE_BYTES}-byte \
+                         wire limit. The stream cannot continue past a record it refused to read, \
+                         so the connection is closed"
+                    )),
+                    None => waku_protocol::diagnostics::log(format!(
+                        "waku-daemon connection {subscriber_id}: sealed stream failed: {error:#}"
+                    )),
+                }
                 break 'connection;
             }
         }
@@ -1664,6 +1691,58 @@ where
     sealed.send(&serde_json::to_vec(value)?)
 }
 
+/// Dispose of a message this connection cannot deliver because it is too large
+/// for the client to read.
+///
+/// The connection stays open, since nothing reached the socket. A message that
+/// was the reply to a request is replaced by an error reply: the client would
+/// otherwise wait out its whole request timeout for a reply that was dropped.
+fn answer_undeliverable<S>(
+    sealed: &mut SealedConnection<S>,
+    message: &ServerMessage,
+    error: &anyhow::Error,
+) -> anyhow::Result<()>
+where
+    S: io::Read + io::Write,
+{
+    let kind = wire_kind(message);
+    let ServerMessage::Response { request_id, .. } = message else {
+        waku_protocol::diagnostics::log(format!(
+            "waku-daemon could not send a {kind} to a client: {error}; \
+             the message was dropped and the connection stays open"
+        ));
+        return Ok(());
+    };
+    waku_protocol::diagnostics::log(format!(
+        "waku-daemon could not answer request {request_id}: {error}; \
+         the client received an error instead and the connection stays open"
+    ));
+    write_sealed(
+        sealed,
+        &ServerMessage::Response {
+            request_id: *request_id,
+            outcome: ResponseOutcome::Error {
+                error: RpcError {
+                    message: format!("Waku daemon could not send this response: {error}"),
+                },
+            },
+        },
+    )
+}
+
+/// The size of an oversized record the client sent, when that is why a read
+/// failed.
+fn record_too_large_to_read(error: &anyhow::Error) -> Option<usize> {
+    error
+        .chain()
+        .find_map(|cause| match cause.downcast_ref::<tungstenite::Error>() {
+            Some(tungstenite::Error::Capacity(
+                tungstenite::error::CapacityError::MessageTooLong { size, .. },
+            )) => Some(*size),
+            _ => None,
+        })
+}
+
 /// A read that timed out, as opposed to one that failed.
 fn is_transport_timeout(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
@@ -1705,6 +1784,7 @@ mod tests {
     use serde_json::json;
     use std::path::PathBuf;
     use waku_client::{DaemonClient, DaemonSupervisor};
+    use waku_protocol::sealed::MAX_RECORD_PLAINTEXT_BYTES;
 
     #[derive(Default)]
     struct TestBackend {
@@ -2326,6 +2406,149 @@ persona: None,
             events.recv_timeout(Duration::from_secs(1)),
             Err(RecvTimeoutError::Disconnected)
         ));
+        server.join().unwrap();
+    }
+
+    /// A saved task one byte too large for the wire: whatever carries it
+    /// cannot be sent in either direction.
+    fn unsendable_session() -> AgentSession {
+        AgentSession {
+            title: "x".repeat(MAX_RECORD_PLAINTEXT_BYTES),
+            ..AgentSession::new(Uuid::new_v4(), ProviderKind::Codex)
+        }
+    }
+
+    /// A request too large for the daemon to read fails as that request.
+    ///
+    /// It used to fail as a connection instead: the daemon refused the record,
+    /// the desktop reconnected, queued the same save again, and the daemon
+    /// refused it again — a reconnect loop in which nothing else got through.
+    /// Refused before it is written, it costs one message.
+    #[test]
+    fn an_oversized_request_fails_alone_and_the_connection_survives() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let server_shutdown = shutdown.clone();
+        let server = std::thread::spawn(move || {
+            serve(
+                listener,
+                "secret".into(),
+                Arc::new(DaemonIdentity::generate()),
+                Arc::new(TestBackend::default()),
+                server_shutdown,
+                ServerOptions {
+                    allow_shutdown: true,
+                    ..ServerOptions::default()
+                },
+            )
+            .unwrap()
+        });
+        let client = DaemonClient::connect(&address.to_string(), "secret".into()).unwrap();
+        let unsendable_save = || Command::SaveTaskState {
+            projects: Vec::new(),
+            live_session_ids: Vec::new(),
+            sessions: vec![unsendable_session()],
+        };
+
+        let error = client
+            .request(Uuid::nil(), Uuid::nil(), unsendable_save())
+            .expect_err("a request the daemon cannot read must not reach it");
+        assert!(error.to_string().contains("saveTaskState"), "{error}");
+        assert!(error.to_string().contains("bytes on the wire"), "{error}");
+        // The desktop saves through the fire-and-forget form, which has no
+        // reply to fail. It must not cost the connection either.
+        client
+            .notify(Uuid::nil(), Uuid::nil(), unsendable_save())
+            .unwrap();
+
+        // Neither message was written, so no record counter went missing: this
+        // request opens on the daemon and is answered over the same connection.
+        let response = client
+            .request(Uuid::new_v4(), Uuid::new_v4(), Command::AttachSession)
+            .unwrap();
+        assert!(matches!(
+            response,
+            ResponsePayload::SessionRuntime {
+                runtime_id: None,
+                ..
+            }
+        ));
+        assert!(!client.is_disconnected());
+
+        client.shutdown();
+        server.join().unwrap();
+    }
+
+    /// Answers a task's hydration with a task no client can read, and
+    /// everything else normally.
+    struct OversizedResponseBackend;
+
+    impl Backend for OversizedResponseBackend {
+        fn handle(&self, request: Request, _events: EventSink) -> anyhow::Result<ResponsePayload> {
+            match request.command {
+                Command::HydrateSession { session_id } => {
+                    let mut session = unsendable_session();
+                    session.id = session_id;
+                    Ok(ResponsePayload::Session {
+                        session: Some(session),
+                    })
+                }
+                _ => Ok(ResponsePayload::Ack),
+            }
+        }
+    }
+
+    /// A response too large for the client to read is answered with an error.
+    ///
+    /// Ending the connection instead left the client to reconnect and ask for
+    /// the same task again: the same loop an oversized request produced, in the
+    /// other direction. Leaving the reply out would be no better, since the
+    /// client would then wait out its whole request timeout.
+    #[test]
+    fn an_oversized_response_is_answered_with_an_error_and_the_connection_survives() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let server_shutdown = shutdown.clone();
+        let server = std::thread::spawn(move || {
+            serve(
+                listener,
+                "secret".into(),
+                Arc::new(DaemonIdentity::generate()),
+                Arc::new(OversizedResponseBackend),
+                server_shutdown,
+                ServerOptions {
+                    allow_shutdown: true,
+                    ..ServerOptions::default()
+                },
+            )
+            .unwrap()
+        });
+        let client = DaemonClient::connect(&address.to_string(), "secret".into()).unwrap();
+
+        let error = client
+            .request(
+                Uuid::nil(),
+                Uuid::nil(),
+                Command::HydrateSession {
+                    session_id: Uuid::new_v4(),
+                },
+            )
+            .expect_err("a response the client cannot read must not be sent");
+        assert!(
+            error.to_string().contains("could not send this response"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("bytes on the wire"), "{error}");
+
+        let response = client
+            .request(Uuid::new_v4(), Uuid::new_v4(), Command::AttachSession)
+            .unwrap();
+        assert!(matches!(response, ResponsePayload::Ack));
+        assert!(!client.is_disconnected());
+
+        client.shutdown();
         server.join().unwrap();
     }
 

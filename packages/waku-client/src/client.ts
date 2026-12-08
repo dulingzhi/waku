@@ -1,4 +1,5 @@
 import {
+  MAX_WIRE_MESSAGE_BYTES,
   PROTOCOL_VERSION,
   type ClientMessage,
   type Command,
@@ -10,6 +11,7 @@ import {
 import {
   ClientHandshake,
   Opener,
+  RECORD_OVERHEAD,
   Sealer,
   SessionKeys,
   type Direction,
@@ -507,11 +509,25 @@ export class WakuClient {
    * Sealing takes a counter and the frame is written immediately: the receiver
    * enforces strictly increasing counters, so those two orders must be the
    * same order. Nothing between them may await.
+   *
+   * A record over the wire limit is refused, and refused before it is sealed.
+   * The daemon cannot read one and closes the connection on it, so sending it
+   * would turn a single oversized request into a dropped connection. Sealing
+   * it anyway would cost a counter, and one spent on a record that never
+   * crosses the wire would make the next record look out of order.
    */
   private sendMessage(socket: WebSocketLike, message: ClientMessage): void {
     const sealer = this.sealer;
     if (!sealer) throw new Error("Waku daemon connection is not sealed yet");
-    socket.send(sealer.seal(new TextEncoder().encode(JSON.stringify(message))));
+    const plaintext = new TextEncoder().encode(JSON.stringify(message));
+    const recordBytes = plaintext.byteLength + RECORD_OVERHEAD;
+    if (recordBytes > MAX_WIRE_MESSAGE_BYTES) {
+      const kind = message.type === "request" ? message.command.type : message.type;
+      throw new Error(
+        `Waku daemon cannot receive this ${kind} request: the record would be ${recordBytes} bytes on the wire, over the ${MAX_WIRE_MESSAGE_BYTES}-byte limit`,
+      );
+    }
+    socket.send(sealer.seal(plaintext));
   }
 
   /**

@@ -15,9 +15,19 @@
 //! could take counters 5 and 6 and then write in the other order, the receiver
 //! would see 6 then 5 and reject the connection as reordered — a bug that only
 //! appears under concurrency and is invisible to a single-threaded test.
+//!
+//! **No record larger than the peer reads.** Every endpoint refuses to read a
+//! record over [`MAX_WIRE_MESSAGE_BYTES`] and cannot recover the stream once it
+//! has refused one, so a sender that wrote such a record would end the
+//! connection with a message the peer never saw. [`SealedConnection::send`]
+//! refuses it first and leaves the socket untouched, which makes it a failure
+//! of that one message rather than of the connection.
 
+use std::fmt;
 use std::io::{Read, Write};
 
+use crate::MAX_WIRE_MESSAGE_BYTES;
+use crate::record::RECORD_OVERHEAD;
 use crate::record::handshake as wire;
 use crate::record::{Direction, Opener, Sealer, SessionKeys};
 use anyhow::{Context as _, Result, bail};
@@ -119,7 +129,17 @@ impl<S: Read + Write> SealedConnection<S> {
     /// does so by owning this value behind a single lock; the guarantee the
     /// receiver enforces (strictly increasing counters) only holds if the
     /// counter order and the wire order are the same order.
+    ///
+    /// A record the peer would refuse to read is not written at all: the call
+    /// fails with [`RecordTooLarge`] and the connection is left as it was.
     pub fn send(&mut self, plaintext: &[u8]) -> Result<()> {
+        // Before sealing, not after. Sealing would spend a counter on a record
+        // that never crosses the wire, and the opener on the other side accepts
+        // only `last + 1`: the next message would then arrive looking out of
+        // order and end the connection this refusal exists to protect.
+        if let Some(too_large) = record_too_large(plaintext.len()) {
+            return Err(too_large.into());
+        }
         let record = self.sealer.seal(plaintext)?;
         self.socket
             .send(Message::Binary(record.into()))
@@ -229,6 +249,62 @@ impl<S: Read + Write> SealedConnection<S> {
     }
 }
 
+/// The largest plaintext one record may carry.
+///
+/// The wire limit is measured on the record, so the counter and the
+/// authentication tag come out of it.
+pub const MAX_RECORD_PLAINTEXT_BYTES: usize = MAX_WIRE_MESSAGE_BYTES - RECORD_OVERHEAD;
+
+/// A message that was not sent because its record is larger than any endpoint
+/// reads.
+///
+/// Returned before anything reaches the socket, so it describes one message
+/// and not the connection: the caller fails that message and goes on sending
+/// over the same connection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecordTooLarge {
+    /// The size the record would have had on the wire.
+    pub record_bytes: usize,
+    /// The largest record every endpoint reads.
+    pub max_bytes: usize,
+}
+
+impl fmt::Display for RecordTooLarge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the record would be {} bytes on the wire, over the {}-byte limit",
+            self.record_bytes, self.max_bytes
+        )
+    }
+}
+
+impl std::error::Error for RecordTooLarge {}
+
+/// Whether a plaintext of `plaintext_bytes` seals into a record no endpoint
+/// reads.
+fn record_too_large(plaintext_bytes: usize) -> Option<RecordTooLarge> {
+    // Saturating: a length near `usize::MAX` must still be refused, not wrap
+    // around into a size that looks small enough to send.
+    let record_bytes = plaintext_bytes.saturating_add(RECORD_OVERHEAD);
+    (record_bytes > MAX_WIRE_MESSAGE_BYTES).then_some(RecordTooLarge {
+        record_bytes,
+        max_bytes: MAX_WIRE_MESSAGE_BYTES,
+    })
+}
+
+/// Whether a failed [`SealedConnection::send`] refused the record for its
+/// size, as opposed to finding the socket broken.
+///
+/// The two ask for different things of the caller. A broken socket ends the
+/// connection; a refused record leaves it intact, and only the one message
+/// that did not fit has failed.
+pub fn is_record_too_large(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<RecordTooLarge>().is_some())
+}
+
 /// Why a daemon could not accept a connection.
 ///
 /// The plaintext case carries the socket back so the daemon can explain itself;
@@ -273,5 +349,138 @@ fn read_binary_frame<S: Read + Write>(
                 )));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+    use std::sync::{Arc, Mutex};
+    use tungstenite::protocol::Role;
+
+    /// One end of an in-memory byte pipe: what either end writes, the other
+    /// reads. Reading an empty pipe reports `WouldBlock`, the same way a socket
+    /// with a read timeout does.
+    #[derive(Clone)]
+    struct PipeEnd {
+        buffers: Arc<Mutex<[Vec<u8>; 2]>>,
+        side: usize,
+    }
+
+    fn pipe() -> (PipeEnd, PipeEnd) {
+        let buffers = Arc::new(Mutex::new([Vec::new(), Vec::new()]));
+        (
+            PipeEnd {
+                buffers: buffers.clone(),
+                side: 0,
+            },
+            PipeEnd { buffers, side: 1 },
+        )
+    }
+
+    impl io::Read for PipeEnd {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let mut buffers = self.buffers.lock().unwrap();
+            let mine = &mut buffers[self.side];
+            if mine.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "nothing to read"));
+            }
+            let length = out.len().min(mine.len());
+            out[..length].copy_from_slice(&mine[..length]);
+            mine.drain(..length);
+            Ok(length)
+        }
+    }
+
+    impl io::Write for PipeEnd {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.buffers.lock().unwrap()[1 - self.side].extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A client and a daemon that share keys and a pipe, as if a handshake had
+    /// just completed between them. No WebSocket handshake crosses the pipe:
+    /// both ends are built past it, which is the state the handshake leaves.
+    fn connected_pair() -> (SealedConnection<PipeEnd>, SealedConnection<PipeEnd>) {
+        let derive = || SessionKeys::derive(b"sealed connection tests", &[0x5a_u8; 32]);
+        let (client_stream, daemon_stream) = pipe();
+        let client = SealedConnection::from_keys(
+            tungstenite::WebSocket::from_raw_socket(client_stream, Role::Client, None),
+            derive(),
+            Side::Client,
+        );
+        let daemon = SealedConnection::from_keys(
+            tungstenite::WebSocket::from_raw_socket(daemon_stream, Role::Server, None),
+            derive(),
+            Side::Daemon,
+        );
+        (client, daemon)
+    }
+
+    /// The wire limit is spent on the record, so the last byte of headroom is
+    /// the tag's and the counter's, not the plaintext's.
+    #[test]
+    fn the_wire_limit_is_measured_on_the_record_not_the_plaintext() {
+        assert_eq!(record_too_large(MAX_RECORD_PLAINTEXT_BYTES), None);
+        assert_eq!(
+            record_too_large(MAX_RECORD_PLAINTEXT_BYTES + 1),
+            Some(RecordTooLarge {
+                record_bytes: MAX_WIRE_MESSAGE_BYTES + 1,
+                max_bytes: MAX_WIRE_MESSAGE_BYTES,
+            })
+        );
+        // Adding the overhead must not wrap a huge length into a small one.
+        assert_eq!(
+            record_too_large(usize::MAX).map(|refused| refused.record_bytes),
+            Some(usize::MAX)
+        );
+    }
+
+    /// An oversized message is refused as that message and nothing else: the
+    /// daemon never sees it, the counter it would have taken is still free,
+    /// and the next record opens as though nothing had been queued.
+    #[test]
+    fn an_oversized_record_is_refused_and_the_connection_goes_on() {
+        let (mut client, mut daemon) = connected_pair();
+        let oversized = vec![0_u8; MAX_RECORD_PLAINTEXT_BYTES + 1];
+
+        let error = client
+            .send(&oversized)
+            .expect_err("a record over the wire limit must not be sent");
+        drop(oversized);
+        assert!(is_record_too_large(&error), "{error:#}");
+        assert_eq!(
+            error.downcast_ref::<RecordTooLarge>(),
+            Some(&RecordTooLarge {
+                record_bytes: MAX_WIRE_MESSAGE_BYTES + 1,
+                max_bytes: MAX_WIRE_MESSAGE_BYTES,
+            })
+        );
+
+        // The opener accepts only `last + 1`. Had the refused message spent a
+        // counter, this record would arrive as 2 and end the connection.
+        client
+            .send(b"still connected")
+            .expect("the socket is intact");
+        assert_eq!(
+            daemon.read().expect("the record opens").as_deref(),
+            Some(&b"still connected"[..])
+        );
+        assert_eq!(client.sealer.counter(), 1);
+    }
+
+    /// A failure that is not about size is not mistaken for one: the caller
+    /// must still treat it as a broken connection.
+    #[test]
+    fn a_broken_socket_is_not_reported_as_an_oversized_record() {
+        let error = anyhow::Error::new(io::Error::new(io::ErrorKind::BrokenPipe, "gone"))
+            .context("could not write a record");
+        assert!(!is_record_too_large(&error));
     }
 }

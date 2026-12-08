@@ -1171,20 +1171,37 @@ impl StateStore {
             .iter()
             .filter(|session| dirty_ids.contains(&session.id))
             .cloned()
-            .collect();
-        let live_session_ids = state.sessions.iter().map(|session| session.id).collect();
-        self.daemon
-            .client()
-            .notify(
-                Uuid::nil(),
-                Uuid::nil(),
-                Command::SaveTaskState {
-                    projects: state.projects.clone(),
-                    live_session_ids,
-                    sessions,
-                },
-            )
-            .map_err(to_io_error)?;
+            .collect::<Vec<AgentSession>>();
+        let live_session_ids: Vec<Uuid> = state.sessions.iter().map(|session| session.id).collect();
+        // One message per changed task, not one message for the whole batch.
+        //
+        // A message may only be as large as the daemon will read, and a task's
+        // transcript has no such bound. Sent together, one task too large to
+        // send makes every save that includes it undeliverable, and the other
+        // changed tasks lose those saves for as long as it keeps changing. Sent
+        // apart, a task that does not fit is dropped alone and the log can name
+        // it. The daemon merges a save task by task and projects by id, so the
+        // split is not visible in what it stores.
+        let client = self.daemon.client();
+        let save = |sessions| Command::SaveTaskState {
+            // Every message carries the projects: they are small, and a save
+            // that only renamed a project must not lose it to a task that was
+            // too large to send.
+            projects: state.projects.clone(),
+            live_session_ids: live_session_ids.clone(),
+            sessions,
+        };
+        if sessions.is_empty() {
+            // A save that changed no task still carries project changes.
+            client
+                .notify(Uuid::nil(), Uuid::nil(), save(Vec::new()))
+                .map_err(to_io_error)?;
+        }
+        for session in sessions {
+            client
+                .notify(Uuid::nil(), Uuid::nil(), save(vec![session]))
+                .map_err(to_io_error)?;
+        }
         state.dirty_sessions.clear();
         Ok(())
     }

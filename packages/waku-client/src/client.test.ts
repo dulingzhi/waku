@@ -9,7 +9,7 @@ import {
   daemonUrl,
   type WebSocketLike,
 } from "./client";
-import { PROTOCOL_VERSION } from "./generated";
+import { MAX_WIRE_MESSAGE_BYTES, PROTOCOL_VERSION } from "./generated";
 import { fingerprintOf } from "./pairing";
 import {
   agreementBytes,
@@ -258,6 +258,41 @@ describe("WakuClient", () => {
       outcome: { status: "error", error: { message: "nope" } },
     });
     expect(await settled).toBeInstanceOf(WakuRpcError);
+  });
+
+  test("refuses an oversized request without spending a record counter", async () => {
+    const { client, sockets } = fixture();
+    const active = await connect(client, sockets);
+    // `connect` records the protocol hello and nothing else.
+    const helloFrames = active.sent.length;
+
+    // In practice this is a saved task whose transcript has outgrown what the
+    // daemon reads; any command carrying a string this long is the same case.
+    const oversized = client.request({ type: "prompt", prompt: "x".repeat(MAX_WIRE_MESSAGE_BYTES) });
+    // The exact size depends on the request envelope around the prompt, so the
+    // assertion is about which request it names and which limit it broke.
+    const failure: Error = await oversized.then(
+      () => {
+        throw new Error("an oversized request must not be sent");
+      },
+      (cause: unknown) => cause as Error,
+    );
+    expect(failure.message).toMatch(
+      /^Waku daemon cannot receive this prompt request: the record would be \d+ bytes on the wire, over the 50331648-byte limit$/,
+    );
+
+    // Nothing reached the socket, and the next record is still the one after
+    // the last that did: the stand-in's opener refuses a gap, so a counter
+    // spent on the refused request would make this frame fail to open.
+    expect(active.sent).toHaveLength(helloFrames);
+    const next = client.request({ type: "getSettings" });
+    const request = JSON.parse(active.sent[helloFrames]!);
+    await active.receive({
+      type: "response",
+      requestId: request.requestId,
+      outcome: { status: "ok", payload: { type: "ack" } },
+    });
+    await expect(next).resolves.toEqual({ type: "ack" });
   });
 
   test("deduplicates events and resumes from the last sequence", async () => {
